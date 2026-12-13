@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -21,6 +21,7 @@ import {
   convertCurrencyAmount,
   formatCurrency,
 } from '../lib/constraints';
+import { parseApiJson } from '../lib/http';
 import {
   GlassButton,
   GlassCard,
@@ -96,6 +97,7 @@ export const FlightTicketsView: React.FC<FlightTicketsViewProps> = ({
   const [mode, setMode] = useState<FlightViewMode>(
     aviationstackConfigured ? 'live_schedule' : 'fare_ideas'
   );
+  const userToggledModeRef = useRef(false);
   const [origin, setOrigin] = useState('New Delhi (DEL)');
   const [cabin, setCabin] = useState<CabinClass>('economy');
   const [isSearching, setIsSearching] = useState(false);
@@ -103,6 +105,27 @@ export const FlightTicketsView: React.FC<FlightTicketsViewProps> = ({
   const [fareResults, setFareResults] = useState<FlightSearchResponse | null>(null);
   const [liveResults, setLiveResults] = useState<LiveFlightSearchResponse | null>(null);
   const [appliedFlightId, setAppliedFlightId] = useState<string | null>(null);
+
+  // Sync default tab once /api/providers confirms Aviationstack is configured
+  useEffect(() => {
+    if (aviationstackConfigured && !userToggledModeRef.current) {
+      setMode('live_schedule');
+    }
+  }, [aviationstackConfigured]);
+
+  // Clear stale flight results and errors whenever destination, origin, dates, or currency change
+  useEffect(() => {
+    setLiveResults(null);
+    setFareResults(null);
+    setAppliedFlightId(null);
+    setError(null);
+  }, [
+    constraints.destination,
+    constraints.startDate,
+    constraints.endDate,
+    constraints.currency,
+    origin,
+  ]);
 
   const handleSearch = async (targetMode: FlightViewMode = mode) => {
     if (!origin.trim() || !constraints.destination.trim()) return;
@@ -124,9 +147,10 @@ export const FlightTicketsView: React.FC<FlightTicketsViewProps> = ({
           }),
         });
 
-        const payload = (await response.json()) as LiveFlightSearchResponse & {
-          error?: string;
-        };
+        const payload = await parseApiJson<LiveFlightSearchResponse>(
+          response,
+          'Could not retrieve live Aviationstack flight schedules.'
+        );
 
         if (!response.ok || !payload.flights) {
           throw new Error(
@@ -151,9 +175,10 @@ export const FlightTicketsView: React.FC<FlightTicketsViewProps> = ({
           }),
         });
 
-        const payload = (await response.json()) as FlightSearchResponse & {
-          error?: string;
-        };
+        const payload = await parseApiJson<FlightSearchResponse>(
+          response,
+          'Could not retrieve international flight fare ideas.'
+        );
 
         if (!response.ok || !payload.flights) {
           throw new Error(
@@ -210,6 +235,7 @@ export const FlightTicketsView: React.FC<FlightTicketsViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                userToggledModeRef.current = true;
                 setMode('live_schedule');
                 setError(null);
               }}
@@ -224,6 +250,7 @@ export const FlightTicketsView: React.FC<FlightTicketsViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                userToggledModeRef.current = true;
                 setMode('fare_ideas');
                 setError(null);
               }}

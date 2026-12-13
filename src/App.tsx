@@ -22,6 +22,7 @@ import {
   sortActivitiesChronologically,
 } from './lib/constraints';
 import { generateIcsCalendar, triggerFileDownload } from './lib/ics';
+import { parseApiJson } from './lib/http';
 import { ConstraintsSidebar } from './components/ConstraintsSidebar';
 import { SummaryMetricsBar } from './components/SummaryMetricsBar';
 import { ItineraryView } from './components/ItineraryView';
@@ -124,22 +125,22 @@ export default function App() {
 
   useEffect(() => {
     fetch('/api/providers')
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            huggingfaceConfigured?: boolean;
-            aviationstackConfigured?: boolean;
-            hfModel?: string;
-          } | null
-        ) => {
-          if (data) {
-            setHfConfigured(Boolean(data.huggingfaceConfigured));
-            setAviationstackConfigured(Boolean(data.aviationstackConfigured));
-            if (data.hfModel) setHfModel(data.hfModel);
-          }
-        }
+      .then((res) =>
+        res.ok
+          ? parseApiJson<{
+              huggingfaceConfigured?: boolean;
+              aviationstackConfigured?: boolean;
+              hfModel?: string;
+            }>(res, '')
+          : null
       )
+      .then((data) => {
+        if (data) {
+          setHfConfigured(Boolean(data.huggingfaceConfigured));
+          setAviationstackConfigured(Boolean(data.aviationstackConfigured));
+          if (data.hfModel) setHfModel(data.hfModel);
+        }
+      })
       .catch(() => {
         // ignore startup probe failure
       });
@@ -357,10 +358,10 @@ export default function App() {
         }),
       });
 
-      const payload = (await response.json()) as {
-        itinerary?: Itinerary;
-        error?: string;
-      };
+      const payload = await parseApiJson<{ itinerary?: Itinerary }>(
+        response,
+        'Could not generate itinerary. Please try again.'
+      );
 
       if (!response.ok || !payload.itinerary) {
         throw new Error(
@@ -395,10 +396,10 @@ export default function App() {
         body: JSON.stringify({ itinerary, constraints, provider }),
       });
 
-      const payload = (await response.json()) as {
-        itinerary?: Itinerary;
-        error?: string;
-      };
+      const payload = await parseApiJson<{ itinerary?: Itinerary }>(
+        response,
+        'Could not repair itinerary violations.'
+      );
 
       if (!response.ok || !payload.itinerary) {
         throw new Error(

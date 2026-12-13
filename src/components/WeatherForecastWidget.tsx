@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Cloud,
@@ -12,15 +12,239 @@ import {
   Sun,
 } from 'lucide-react';
 import {
+  WeatherDayForecast,
   WeatherForecastResponse,
   WeatherIconType,
 } from '../types/travel';
+import { parseApiJson } from '../lib/http';
 import { GlassButton, GlassCard, GlassPanel } from './glass/GlassPrimitives';
 
 interface WeatherForecastWidgetProps {
   destination: string;
   startDate: string;
   endDate: string;
+}
+
+const COUNTRY_TO_CITY_FALLBACK: Record<string, string> = {
+  japan: 'Tokyo, Japan',
+  india: 'New Delhi, India',
+  france: 'Paris, France',
+  italy: 'Rome, Italy',
+  spain: 'Madrid, Spain',
+  portugal: 'Lisbon, Portugal',
+  switzerland: 'Zurich, Switzerland',
+  germany: 'Berlin, Germany',
+  austria: 'Vienna, Austria',
+  netherlands: 'Amsterdam, Netherlands',
+  greece: 'Athens, Greece',
+  turkey: 'Istanbul, Turkey',
+  iceland: 'Reykjavik, Iceland',
+  norway: 'Oslo, Norway',
+  sweden: 'Stockholm, Sweden',
+  denmark: 'Copenhagen, Denmark',
+  finland: 'Helsinki, Finland',
+  ireland: 'Dublin, Ireland',
+  uk: 'London, United Kingdom',
+  'united kingdom': 'London, United Kingdom',
+  usa: 'New York, United States',
+  'united states': 'New York, United States',
+  canada: 'Toronto, Canada',
+  mexico: 'Mexico City, Mexico',
+  brazil: 'Rio de Janeiro, Brazil',
+  thailand: 'Bangkok, Thailand',
+  vietnam: 'Hanoi, Vietnam',
+  indonesia: 'Denpasar, Indonesia',
+  malaysia: 'Kuala Lumpur, Malaysia',
+  singapore: 'Singapore',
+  'south korea': 'Seoul, South Korea',
+  australia: 'Sydney, Australia',
+  'new zealand': 'Auckland, New Zealand',
+  uae: 'Dubai, United Arab Emirates',
+  egypt: 'Cairo, Egypt',
+  morocco: 'Marrakech, Morocco',
+  'south africa': 'Cape Town, South Africa',
+  'sri lanka': 'Colombo, Sri Lanka',
+  nepal: 'Kathmandu, Nepal',
+  maldives: 'Male, Maldives',
+};
+
+function mapWmoCodeClient(code: number): {
+  condition: string;
+  icon: WeatherIconType;
+} {
+  if (code === 0) return { condition: 'Clear Sky', icon: 'sun' };
+  if (code === 1 || code === 2) return { condition: 'Partly Cloudy', icon: 'partly_cloudy' };
+  if (code === 3) return { condition: 'Overcast', icon: 'cloudy' };
+  if (code === 45 || code === 48) return { condition: 'Foggy', icon: 'fog' };
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+    return {
+      condition: code >= 63 || code >= 81 ? 'Rain Showers' : 'Light Rain',
+      icon: 'rain',
+    };
+  }
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
+    return { condition: 'Snow', icon: 'snow' };
+  }
+  if (code >= 95) return { condition: 'Thunderstorm', icon: 'storm' };
+  return { condition: 'Partly Cloudy', icon: 'partly_cloudy' };
+}
+
+function formatDayShort(dateStr: string): string {
+  const d = new Date(`${dateStr}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function buildPackingTip(tempC: number, maxRainChance: number, hasSnow: boolean): string {
+  const parts: string[] = [];
+  if (hasSnow || tempC <= 4) {
+    parts.push('Pack a warm insulated coat, gloves, and thermal layers');
+  } else if (tempC <= 13) {
+    parts.push('Bring a medium jacket and breathable layering pieces');
+  } else if (tempC <= 23) {
+    parts.push('Light layers and comfortable walking shoes are ideal');
+  } else {
+    parts.push('Pack breathable warm-weather clothing, sunglasses, and sunscreen');
+  }
+  if (maxRainChance >= 40) {
+    parts.push('plus a compact umbrella or rain shell for likely showers');
+  }
+  return `${parts.join(', ')}.`;
+}
+
+/**
+ * Direct keyless Open-Meteo browser fallback so live weather continues working
+ * smoothly even if the backend API route is unreachable or temporarily degraded.
+ */
+async function fetchOpenMeteoClientFallback(
+  destination: string,
+  signal?: AbortSignal
+): Promise<WeatherForecastResponse> {
+  const cleaned = destination.replace(/\([^)]*\)/g, '').trim();
+  const normalized = COUNTRY_TO_CITY_FALLBACK[cleaned.toLowerCase()] || cleaned;
+  const segments = normalized
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const cityName = segments[0] || normalized;
+  const countryHint = segments[1]?.toLowerCase() || '';
+
+  const geoParams = new URLSearchParams({
+    name: cityName,
+    count: '5',
+    language: 'en',
+    format: 'json',
+  });
+
+  const geoRes = await fetch(
+    `https://geocoding-api.open-meteo.com/v1/search?${geoParams.toString()}`,
+    { signal }
+  );
+  if (!geoRes.ok) {
+    throw new Error('Could not resolve destination coordinates for live weather.');
+  }
+
+  const geoJson = (await geoRes.json()) as {
+    results?: Array<{
+      name: string;
+      country?: string;
+      latitude: number;
+      longitude: number;
+    }>;
+  };
+
+  const results = geoJson.results ?? [];
+  const match =
+    (countryHint
+      ? results.find((r) => r.country?.toLowerCase().includes(countryHint))
+      : undefined) || results[0];
+
+  if (!match) {
+    throw new Error(`No weather station found for "${cleaned}".`);
+  }
+
+  const weatherParams = new URLSearchParams({
+    latitude: String(match.latitude),
+    longitude: String(match.longitude),
+    current:
+      'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m',
+    daily:
+      'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+    timezone: 'auto',
+    forecast_days: '5',
+  });
+
+  const weatherRes = await fetch(
+    `https://api.open-meteo.com/v1/forecast?${weatherParams.toString()}`,
+    { signal }
+  );
+  if (!weatherRes.ok) {
+    throw new Error('Live weather service is temporarily unavailable.');
+  }
+
+  const data = (await weatherRes.json()) as {
+    current?: {
+      temperature_2m?: number;
+      relative_humidity_2m?: number;
+      apparent_temperature?: number;
+      weather_code?: number;
+      wind_speed_10m?: number;
+    };
+    daily?: {
+      time?: string[];
+      weather_code?: number[];
+      temperature_2m_max?: number[];
+      temperature_2m_min?: number[];
+      precipitation_probability_max?: number[];
+    };
+  };
+
+  const currentMapped = mapWmoCodeClient(data.current?.weather_code ?? 1);
+  const currentTempC = Math.round(data.current?.temperature_2m ?? 15);
+  const feelsLikeC = Math.round(data.current?.apparent_temperature ?? currentTempC);
+
+  const times = data.daily?.time ?? [];
+  const daily: WeatherDayForecast[] = times.slice(0, 5).map((dateStr, idx) => {
+    const mapped = mapWmoCodeClient(data.daily?.weather_code?.[idx] ?? 1);
+    return {
+      date: dateStr,
+      dayLabel: formatDayShort(dateStr),
+      condition: mapped.condition,
+      icon: mapped.icon,
+      tempHighC: Math.round(data.daily?.temperature_2m_max?.[idx] ?? currentTempC + 3),
+      tempLowC: Math.round(data.daily?.temperature_2m_min?.[idx] ?? currentTempC - 4),
+      precipChance: Math.round(data.daily?.precipitation_probability_max?.[idx] ?? 0),
+    };
+  });
+
+  const maxRain = daily.reduce((m, d) => Math.max(m, d.precipChance), 0);
+  const hasSnow = daily.some((d) => d.icon === 'snow') || currentMapped.icon === 'snow';
+  const resolvedLocation = match.country ? `${match.name}, ${match.country}` : match.name;
+
+  return {
+    destination: cleaned,
+    resolvedLocation,
+    currentTempC,
+    feelsLikeC,
+    condition: currentMapped.condition,
+    icon: currentMapped.icon,
+    humidityPercent: Math.round(data.current?.relative_humidity_2m ?? 50),
+    windKph: Math.round(data.current?.wind_speed_10m ?? 10),
+    packingTip: buildPackingTip(currentTempC, maxRain, hasSnow),
+    daily,
+    sources: [
+      {
+        title: `Open-Meteo Live Forecast (${resolvedLocation})`,
+        uri: 'https://open-meteo.com/',
+      },
+    ],
+    dataSource: 'open_meteo_live',
+    fetchedAt: new Date().toISOString(),
+  };
 }
 
 function toDisplayTemp(tempC: number, unit: 'C' | 'F'): string {
@@ -110,11 +334,19 @@ export const WeatherForecastWidget: React.FC<WeatherForecastWidgetProps> = ({
   const [forecast, setForecast] = useState<WeatherForecastResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const lastDestinationRef = useRef<string>(destination.trim().toLowerCase());
 
   const loadWeather = useCallback(
     async (signal?: AbortSignal) => {
       const cleanDest = destination.trim();
       if (!cleanDest) return;
+
+      const normalizedDest = cleanDest.toLowerCase();
+      if (lastDestinationRef.current !== normalizedDest) {
+        lastDestinationRef.current = normalizedDest;
+        setForecast(null);
+      }
+
       setIsLoading(true);
       setError(null);
 
@@ -130,9 +362,10 @@ export const WeatherForecastWidget: React.FC<WeatherForecastWidgetProps> = ({
           signal,
         });
 
-        const payload = (await res.json()) as WeatherForecastResponse & {
-          error?: string;
-        };
+        const payload = await parseApiJson<WeatherForecastResponse>(
+          res,
+          'Could not fetch live weather forecast.'
+        );
 
         if (!res.ok || !payload.daily) {
           throw new Error(payload.error || 'Could not fetch live weather forecast.');
@@ -141,11 +374,26 @@ export const WeatherForecastWidget: React.FC<WeatherForecastWidgetProps> = ({
         setForecast(payload);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Unable to load destination weather.'
-        );
+
+        // Fall back to direct live Open-Meteo meteorological data so weather stays functional
+        try {
+          const directForecast = await fetchOpenMeteoClientFallback(cleanDest, signal);
+          if (!signal?.aborted) {
+            setForecast(directForecast);
+            setError(null);
+          }
+        } catch (fallbackErr) {
+          if (fallbackErr instanceof DOMException && fallbackErr.name === 'AbortError') {
+            return;
+          }
+          setError(
+            fallbackErr instanceof Error
+              ? fallbackErr.message
+              : err instanceof Error
+                ? err.message
+                : 'Unable to load destination weather.'
+          );
+        }
       } finally {
         if (!signal?.aborted) {
           setIsLoading(false);
@@ -264,8 +512,8 @@ export const WeatherForecastWidget: React.FC<WeatherForecastWidgetProps> = ({
       )}
 
       {/* Error State */}
-      {!isLoading && error && !forecast && (
-        <div className="px-5 py-4 flex items-center justify-between gap-3 text-xs text-rose-900 dark:text-rose-200">
+      {!isLoading && error && (
+        <div className="px-5 py-3.5 bg-rose-500/10 border-b border-rose-400/25 flex items-center justify-between gap-3 text-xs text-rose-900 dark:text-rose-200">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
             <span>{error}</span>
