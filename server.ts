@@ -1,0 +1,1525 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  Activity,
+  ActivityCategory,
+  AiProvider,
+  CabinClass,
+  ConstraintViolation,
+  CurrencyCode,
+  FlightIdea,
+  FlightSearchResponse,
+  GroundingSource,
+  Itinerary,
+  LiveFlightRecord,
+  LiveFlightSearchResponse,
+  PlaceholderVenue,
+  TripConstraints,
+  WeatherDayForecast,
+  WeatherForecastResponse,
+  WeatherIconType,
+} from './src/types/travel.ts';
+import {
+  convertCurrencyAmount,
+  evaluateItinerary,
+  getDateRangeList,
+  sortActivitiesChronologically,
+} from './src/lib/constraints.ts';
+import { PACE_LIMITS_MINUTES } from './src/data/presets.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const VALID_CATEGORIES = new Set<ActivityCategory>([
+  'sightseeing',
+  'dining',
+  'museum',
+  'nature',
+  'transit',
+  'culture',
+  'shopping',
+  'rest',
+]);
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Add your API key in Settings > Secrets to generate itineraries.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const ITINERARY_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING, description: 'Concise itinerary title (4-8 words).' },
+    summary: {
+      type: Type.STRING,
+      description: 'Two-sentence overview explaining how the plan fits the budget and schedule.',
+    },
+    days: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          dayNumber: { type: Type.INTEGER },
+          date: { type: Type.STRING, description: 'YYYY-MM-DD' },
+          theme: { type: Type.STRING, description: 'Short descriptive theme for the day.' },
+          activities: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                category: {
+                  type: Type.STRING,
+                  description:
+                    'One of: sightseeing, dining, museum, nature, transit, culture, shopping, rest',
+                },
+                neighborhood: { type: Type.STRING },
+                startTime: { type: Type.STRING, description: '24h HH:MM format, e.g. 09:00' },
+                endTime: { type: Type.STRING, description: '24h HH:MM format, e.g. 10:45' },
+                estimatedCost: {
+                  type: Type.NUMBER,
+                  description: 'Total integer cost for ALL travelers combined in the trip currency.',
+                },
+                openingHoursStart: {
+                  type: Type.STRING,
+                  description: 'Placeholder opening time HH:MM (24h).',
+                },
+                openingHoursEnd: {
+                  type: Type.STRING,
+                  description: 'Placeholder closing time HH:MM (24h).',
+                },
+                transitNotes: {
+                  type: Type.STRING,
+                  description: 'Brief transit estimate to the next stop.',
+                },
+                notes: {
+                  type: Type.STRING,
+                  description: 'One practical sentence about the stop.',
+                },
+              },
+              required: [
+                'title',
+                'category',
+                'neighborhood',
+                'startTime',
+                'endTime',
+                'estimatedCost',
+                'openingHoursStart',
+                'openingHoursEnd',
+                'notes',
+              ],
+            },
+          },
+        },
+        required: ['dayNumber', 'date', 'theme', 'activities'],
+      },
+    },
+  },
+  required: ['title', 'summary', 'days'],
+};
+
+const FLIGHT_IDEAS_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    summary: {
+      type: Type.STRING,
+      description: 'Two concise sentences summarizing typical fares, hubs, and booking advice.',
+    },
+    flights: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          airline: { type: Type.STRING },
+          route: { type: Type.STRING },
+          departureAirport: { type: Type.STRING },
+          arrivalAirport: { type: Type.STRING },
+          stops: { type: Type.STRING },
+          duration: { type: Type.STRING },
+          cabin: { type: Type.STRING },
+          estimatedFarePerPerson: { type: Type.INTEGER },
+          estimatedFareInrPerPerson: { type: Type.INTEGER },
+          bookingTip: { type: Type.STRING },
+          highlights: { type: Type.STRING },
+          bookingProvider: { type: Type.STRING },
+        },
+        required: [
+          'airline',
+          'route',
+          'departureAirport',
+          'arrivalAirport',
+          'stops',
+          'duration',
+          'cabin',
+          'estimatedFarePerPerson',
+          'estimatedFareInrPerPerson',
+          'bookingTip',
+          'highlights',
+        ],
+      },
+    },
+  },
+  required: ['summary', 'flights'],
+};
+
+interface RawItineraryPayload {
+  title?: string;
+  summary?: string;
+  days?: Array<{
+    dayNumber?: number;
+    date?: string;
+    theme?: string;
+    activities?: Array<{
+      title?: string;
+      category?: string;
+      neighborhood?: string;
+      startTime?: string;
+      endTime?: string;
+      estimatedCost?: number;
+      openingHoursStart?: string;
+      openingHoursEnd?: string;
+      transitNotes?: string;
+      notes?: string;
+    }>;
+  }>;
+}
+
+function normalizeTime(value: string | undefined, fallback: string): string {
+  if (!value) return fallback;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return fallback;
+  const hh = Math.min(23, Math.max(0, Number(match[1])));
+  const mm = Math.min(59, Math.max(0, Number(match[2])));
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function normalizeItinerary(
+  raw: RawItineraryPayload,
+  constraints: TripConstraints,
+  expectedDates: string[]
+): Itinerary {
+  const rawDays = Array.isArray(raw.days) ? raw.days : [];
+  const days = expectedDates.map((dateStr, idx) => {
+    const src = rawDays[idx];
+    const activities: Activity[] = (src?.activities ?? []).map((item, actIdx) => {
+      const cat = String(item.category ?? 'sightseeing').toLowerCase() as ActivityCategory;
+      return {
+        id: `d${idx + 1}-a${actIdx + 1}-${Date.now().toString(36).slice(-4)}`,
+        title: (item.title ?? 'Scheduled Activity').trim(),
+        category: VALID_CATEGORIES.has(cat) ? cat : 'sightseeing',
+        neighborhood: (item.neighborhood ?? 'Central').trim(),
+        startTime: normalizeTime(item.startTime, constraints.dayStartTime),
+        endTime: normalizeTime(item.endTime, constraints.dayEndTime),
+        estimatedCost: Math.max(0, Math.round(Number(item.estimatedCost) || 0)),
+        openingHoursStart: item.openingHoursStart
+          ? normalizeTime(item.openingHoursStart, '08:00')
+          : undefined,
+        openingHoursEnd: item.openingHoursEnd
+          ? normalizeTime(item.openingHoursEnd, '21:00')
+          : undefined,
+        transitNotes: item.transitNotes?.trim() || undefined,
+        notes: (item.notes ?? '').trim(),
+      };
+    });
+
+    return {
+      dayNumber: idx + 1,
+      date: dateStr,
+      theme: (src?.theme ?? `Day ${idx + 1} Exploration`).trim(),
+      activities: sortActivitiesChronologically(activities),
+    };
+  });
+
+  return {
+    id: `plan-${Date.now().toString(36)}`,
+    title: (raw.title ?? `${constraints.destination} Itinerary`).trim(),
+    destination: constraints.destination,
+    summary: (raw.summary ?? 'Constraint-checked multi-day itinerary.').trim(),
+    currency: constraints.currency,
+    generatedAt: new Date().toISOString(),
+    source: 'llm',
+    days,
+  };
+}
+
+function buildGenerationPrompt(
+  constraints: TripConstraints,
+  dates: string[],
+  placeholderVenues?: PlaceholderVenue[]
+): string {
+  const paceMinutes = PACE_LIMITS_MINUTES[constraints.pace];
+  const paceHours = (paceMinutes / 60).toFixed(1);
+  const venueBlock =
+    placeholderVenues && placeholderVenues.length > 0
+      ? `CURATED PUBLIC PLACEHOLDER VENUES (prefer and adapt these; you may add realistic public landmark/dining placeholders for ${constraints.destination} if needed):\n${JSON.stringify(placeholderVenues, null, 2)}`
+      : `Use realistic, well-known public landmarks, parks, museums, markets, and neighborhood dining placeholders for ${constraints.destination}. Do NOT pretend to query live pricing or live availability.`;
+
+  return `Create a ${dates.length}-day travel itinerary for ${constraints.destination}.
+
+DATES (produce exactly ${dates.length} days matching these exact YYYY-MM-DD strings):
+${dates.map((d, i) => `- Day ${i + 1}: ${d}`).join('\n')}
+
+HARD CONSTRAINTS (ALL MUST BE SATISFIED MATHEMATICALLY):
+1. Total Budget Ceiling: The sum of estimatedCost across ALL activities on ALL days MUST be <= ${constraints.budget} ${constraints.currency} (total for ${constraints.travelers} traveler${constraints.travelers > 1 ? 's' : ''} combined). Aim for 75% to 95% of the budget so there is clean headroom.
+2. ${
+    constraints.enforceDailyCap
+      ? `Daily Spend Cap: Each individual day's total estimatedCost MUST be <= ${constraints.dailyBudgetCap} ${constraints.currency}.`
+      : 'Daily Spend Cap: Balance spending reasonably across days.'
+  }
+3. Active Day Window: Every activity startTime >= ${constraints.dayStartTime} and endTime <= ${constraints.dayEndTime}. Use strict 24-hour HH:MM format.
+4. Zero Time Overlaps: Activities within each day must be strictly chronological with prev.endTime <= next.startTime.
+5. Transit Buffer Gaps: Leave at least ${constraints.minTransitMinutes} minutes between consecutive activities in different neighborhoods (and at least 15 minutes within the same neighborhood).
+6. Venue Opening Hours: Every activity's [startTime, endTime] MUST fall strictly inside its [openingHoursStart, openingHoursEnd].
+7. Daily Pace Ceiling: Total active scheduled duration per day (sum of endTime - startTime for all activities that day) MUST be <= ${paceMinutes} minutes (${paceHours} hours) for "${constraints.pace}" pace. Plan 3 to 5 well-paced activities per day.
+
+PREFERENCES:
+- Interests: ${constraints.interests.length > 0 ? constraints.interests.join(', ') : 'General highlights'}
+- Must include: ${constraints.mustInclude.trim() || 'None specified'}
+
+${venueBlock}
+
+Double-check your arithmetic on every day's sum of estimatedCost, total sum of estimatedCost, every gap between consecutive activities, and total scheduled minutes per day before returning JSON.`;
+}
+
+function buildRepairPrompt(
+  itinerary: Itinerary,
+  constraints: TripConstraints,
+  violations: ConstraintViolation[]
+): string {
+  const paceMinutes = PACE_LIMITS_MINUTES[constraints.pace];
+  return `You are repairing an existing travel itinerary so that it satisfies EVERY constraint with minimal disruption to the traveler's existing plan.
+
+CURRENT ITINERARY JSON:
+${JSON.stringify(itinerary, null, 2)}
+
+CONSTRAINTS TO SATISFY:
+- Destination: ${constraints.destination}
+- Dates: ${itinerary.days.map((d) => `Day ${d.dayNumber}=${d.date}`).join(', ')}
+- Total Budget Ceiling: <= ${constraints.budget} ${constraints.currency} (sum of ALL estimatedCost)
+- Daily Spend Cap: ${constraints.enforceDailyCap ? `<= ${constraints.dailyBudgetCap} ${constraints.currency} per day` : 'Disabled'}
+- Active Day Window: ${constraints.dayStartTime} to ${constraints.dayEndTime}
+- Min Transit Buffer: >= ${constraints.minTransitMinutes} minutes between different neighborhoods (and >= 10 minutes in the same neighborhood)
+- Opening Hours: Every activity [startTime, endTime] must fit inside [openingHoursStart, openingHoursEnd]
+- Daily Pace Limit: <= ${paceMinutes} active minutes per day (${constraints.pace})
+
+EXACT VIOLATIONS TO FIX:
+${violations.map((v, i) => `${i + 1}. [${v.ruleId}] ${v.summary} — ${v.detail}`).join('\n')}
+
+Make targeted, realistic adjustments (shifting start/end times, swapping an expensive meal for a neighborhood market/cafe, trimming durations, or shortening a day) so ALL violations are resolved and no new violations are introduced. Return the complete repaired itinerary JSON.`;
+}
+
+const HF_DEFAULT_MODELS = [
+  process.env.HF_MODEL || 'Qwen/Qwen2.5-72B-Instruct',
+  'meta-llama/Llama-3.1-8B-Instruct',
+];
+
+function resolveActiveProvider(requested?: AiProvider): 'huggingface' | 'gemini' {
+  if (requested === 'huggingface') return 'huggingface';
+  if (requested === 'gemini') return 'gemini';
+  if (process.env.HF_TOKEN && process.env.HF_TOKEN.trim().length > 0) {
+    return 'huggingface';
+  }
+  return 'gemini';
+}
+
+async function callHuggingFaceJson<T>(
+  systemInstruction: string,
+  userPrompt: string
+): Promise<T> {
+  const token = process.env.HF_TOKEN?.trim();
+  if (!token) {
+    throw new Error(
+      'HF_TOKEN is not configured. Add a free Hugging Face access token as HF_TOKEN in Settings > Secrets to use open-source Hugging Face models.'
+    );
+  }
+
+  let lastError = 'Hugging Face inference request failed.';
+  const modelsToTry = Array.from(new Set(HF_DEFAULT_MODELS));
+
+  for (const model of modelsToTry) {
+    const response = await fetch(
+      'https://router.huggingface.co/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userPrompt },
+          ],
+          max_tokens: 3200,
+          temperature: 0.3,
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => '');
+      lastError = `Hugging Face (${model}) returned ${response.status}: ${errBody.slice(0, 180)}`;
+      if (response.status === 401 || response.status === 403) {
+        throw new Error(
+          'Hugging Face token was rejected. Check your HF_TOKEN in Settings > Secrets.'
+        );
+      }
+      continue;
+    }
+
+    const json = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = json.choices?.[0]?.message?.content?.trim() ?? '';
+    if (!content) {
+      lastError = `Hugging Face (${model}) returned an empty response.`;
+      continue;
+    }
+
+    return extractJsonObject(content) as unknown as T;
+  }
+
+  throw new Error(lastError);
+}
+
+function isRetryableQuotaOrBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand')
+  );
+}
+
+async function callItineraryLlm(
+  prompt: string,
+  provider?: AiProvider
+): Promise<RawItineraryPayload> {
+  const active = resolveActiveProvider(provider);
+
+  if (active === 'huggingface') {
+    const hfSystem =
+      'You are a precision travel operations planner. Return ONLY a valid JSON object inside a ```json code block matching { "title": string, "summary": string, "days": [{ "dayNumber": number, "date": "YYYY-MM-DD", "theme": string, "activities": [{ "title": string, "category": "sightseeing"|"dining"|"museum"|"nature"|"transit"|"culture"|"shopping"|"rest", "neighborhood": string, "startTime": "HH:MM", "endTime": "HH:MM", "estimatedCost": number, "openingHoursStart": "HH:MM", "openingHoursEnd": "HH:MM", "transitNotes": string, "notes": string }] }] }. Strictly satisfy every numeric budget, time-window, transit-gap, opening-hours, and pace constraint.';
+    return callHuggingFaceJson<RawItineraryPayload>(hfSystem, prompt);
+  }
+
+  const ai = getGeminiClient();
+  const systemInstruction =
+    'You are a precision travel operations planner. You build offline-safe itineraries from general public knowledge and provided placeholder venue data without live web calls. You strictly satisfy all numeric budget, time-window, transit-gap, opening-hours, and pace constraints.';
+
+  const geminiAttempts: Array<{ model: string; useThinking: boolean }> = [
+    { model: 'gemini-4-hydrogen', useThinking: true },
+    { model: 'gemini-3.5-flash-lite', useThinking: false },
+  ];
+
+  let lastErr: unknown;
+  for (const attempt of geminiAttempts) {
+    try {
+      const response = await ai.models.generateContent({
+        model: attempt.model,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: ITINERARY_RESPONSE_SCHEMA,
+          ...(attempt.useThinking
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
+            : {}),
+        },
+      });
+
+      const text = (response.text ?? '').trim();
+      if (!text) {
+        throw new Error('The language model returned an empty response.');
+      }
+      return JSON.parse(text) as RawItineraryPayload;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableQuotaOrBusyError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastErr;
+}
+
+function formatLlmError(err: unknown): { status: number; message: string } {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  if (
+    rawMessage.includes('GEMINI_API_KEY is not configured') ||
+    rawMessage.includes('HF_TOKEN is not configured')
+  ) {
+    return { status: 500, message: rawMessage };
+  }
+  if (
+    rawMessage.includes('Hugging Face token was rejected') ||
+    rawMessage.includes('403') ||
+    rawMessage.includes('PERMISSION_DENIED') ||
+    rawMessage.includes('API_KEY_INVALID')
+  ) {
+    return {
+      status: 403,
+      message: rawMessage.includes('Hugging Face')
+        ? rawMessage
+        : 'API key permission error. Check your API key in Settings > Secrets.',
+    };
+  }
+  if (rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message: 'API rate limit reached. Wait a moment and try again, or switch providers.',
+    };
+  }
+  return {
+    status: 502,
+    message: `Request failed: ${rawMessage}`,
+  };
+}
+
+function buildGoogleFlightsUrl(
+  origin: string,
+  destination: string,
+  departDate: string,
+  returnDate: string,
+  cabin: CabinClass,
+  currency: CurrencyCode
+): string {
+  const cabinLabel =
+    cabin === 'business'
+      ? 'business class'
+      : cabin === 'premium_economy'
+        ? 'premium economy'
+        : 'economy';
+  const query = `Flights from ${origin} to ${destination} on ${departDate} returning ${returnDate} ${cabinLabel}`;
+  const params = new URLSearchParams({
+    q: query,
+    curr: currency,
+  });
+  return `https://www.google.com/travel/flights?${params.toString()}`;
+}
+
+function extractJsonObject(text: string): Record<string, unknown> {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('Could not parse structured flight results from live search.');
+  }
+  return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+}
+
+interface RawFlightSearchPayload {
+  summary?: string;
+  flights?: Array<{
+    airline?: string;
+    route?: string;
+    departureAirport?: string;
+    arrivalAirport?: string;
+    stops?: string;
+    duration?: string;
+    cabin?: string;
+    estimatedFarePerPerson?: number;
+    estimatedFareInrPerPerson?: number;
+    bookingTip?: string;
+    highlights?: string;
+    bookingProvider?: string;
+  }>;
+}
+
+async function searchLiveFlightIdeas(params: {
+  origin: string;
+  destination: string;
+  departDate: string;
+  returnDate: string;
+  travelers: number;
+  currency: CurrencyCode;
+  cabin: CabinClass;
+  provider?: AiProvider;
+}): Promise<FlightSearchResponse> {
+  const cabinLabel =
+    params.cabin === 'business'
+      ? 'Business'
+      : params.cabin === 'premium_economy'
+        ? 'Premium Economy'
+        : 'Economy';
+
+  const prompt = `Provide international flight route and indicative round-trip airfare options:
+- Origin: ${params.origin}
+- Destination: ${params.destination} (use the nearest major international airport, e.g., KIX/ITM for Kyoto)
+- Outbound Date: ${params.departDate}
+- Return Date: ${params.returnDate}
+- Travelers: ${params.travelers}
+- Cabin: ${cabinLabel}
+- Display Currency: ${params.currency} (and also provide approximate fare in Indian Rupees INR)
+
+Find 4 realistic, currently operating international airline options (spanning best value, fastest/fewest stops, and full-service carriers) that actually fly this corridor.
+
+Respond with ONLY a valid JSON object inside a \`\`\`json code block matching this exact shape:
+{
+  "summary": "Two concise sentences summarizing typical live fares, best connecting hubs, and booking advice for this corridor.",
+  "flights": [
+    {
+      "airline": "Carrier name (e.g., ANA / Air India / Singapore Airlines)",
+      "route": "e.g., DEL -> KIX (via SIN)",
+      "departureAirport": "IATA code e.g. DEL",
+      "arrivalAirport": "IATA code e.g. KIX",
+      "stops": "Nonstop or 1 stop (Hub)",
+      "duration": "e.g., 11h 45m",
+      "cabin": "${cabinLabel}",
+      "estimatedFarePerPerson": 62000,
+      "estimatedFareInrPerPerson": 62000,
+      "bookingTip": "Short practical tip (baggage, transit visa, or best fare window).",
+      "highlights": "Why this ticket option is attractive (e.g. lowest fare, shortest layover, overnight schedule).",
+      "bookingProvider": "Airline website or Google Flights"
+    }
+  ]
+}
+
+Ensure estimatedFarePerPerson is a clean integer in ${params.currency} and estimatedFareInrPerPerson is a clean integer in INR.`;
+
+  const activeProvider = resolveActiveProvider(params.provider);
+  let parsed: RawFlightSearchPayload = {};
+  const sources: GroundingSource[] = [];
+
+  if (activeProvider === 'huggingface') {
+    parsed = await callHuggingFaceJson<RawFlightSearchPayload>(
+      'You are an international flight routing assistant. Return realistic, currently operating airline corridors and market fare estimates in the requested currency and INR as valid JSON inside a ```json block.',
+      prompt
+    );
+  } else {
+    const ai = getGeminiClient();
+    let groundedSucceeded = false;
+
+    // First try live Google Search grounding on gemini-4-hydrogen; if free-tier grounding hits 429/503, fall back cleanly to gemini-3.5-flash-lite structured JSON
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are an international flight routing assistant grounded in live Google Search results. Return accurate, currently operating airline corridors and realistic market fares in the requested currency and INR.',
+          tools: [{ googleSearch: {} }],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (rawText) {
+        parsed = extractJsonObject(rawText) as RawFlightSearchPayload;
+        const rawChunks =
+          response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        const seenUris = new Set<string>();
+        for (const chunk of rawChunks) {
+          const uri = chunk.web?.uri;
+          const title = chunk.web?.title;
+          if (uri && !seenUris.has(uri)) {
+            seenUris.add(uri);
+            sources.push({
+              title: title || uri,
+              uri,
+            });
+          }
+        }
+        groundedSucceeded = true;
+      }
+    } catch (err) {
+      if (!isRetryableQuotaOrBusyError(err)) {
+        throw err;
+      }
+    }
+
+    if (!groundedSucceeded) {
+      const liteResponse = await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are an international flight routing assistant. Return 4 realistic, currently operating international airline options with accurate hub connections and typical market round-trip fares in the requested currency and Indian Rupees (INR).',
+          responseMimeType: 'application/json',
+          responseSchema: FLIGHT_IDEAS_RESPONSE_SCHEMA,
+        },
+      });
+
+      const liteText = (liteResponse.text ?? '').trim();
+      if (!liteText) {
+        throw new Error('Flight fare lookup returned an empty response.');
+      }
+      parsed = JSON.parse(liteText) as RawFlightSearchPayload;
+    }
+  }
+
+  const defaultBookingUrl = buildGoogleFlightsUrl(
+    params.origin,
+    params.destination,
+    params.departDate,
+    params.returnDate,
+    params.cabin,
+    params.currency
+  );
+
+  const flights: FlightIdea[] = (parsed.flights ?? []).slice(0, 5).map((item, idx) => {
+    const perPerson = Math.max(0, Math.round(Number(item.estimatedFarePerPerson) || 0));
+    const perPersonInr =
+      Number(item.estimatedFareInrPerPerson) > 0
+        ? Math.round(Number(item.estimatedFareInrPerPerson))
+        : convertCurrencyAmount(perPerson, params.currency, 'INR');
+    const airlineName = (item.airline ?? 'International Carrier').trim();
+    const flightBookingUrl = buildGoogleFlightsUrl(
+      item.departureAirport || params.origin,
+      item.arrivalAirport || params.destination,
+      params.departDate,
+      params.returnDate,
+      params.cabin,
+      params.currency
+    );
+
+    return {
+      id: `flt-${idx + 1}-${Date.now().toString(36)}`,
+      airline: airlineName,
+      route: (item.route ?? `${params.origin} → ${params.destination}`).trim(),
+      departureAirport: (item.departureAirport ?? '').trim(),
+      arrivalAirport: (item.arrivalAirport ?? '').trim(),
+      stops: (item.stops ?? '1 stop').trim(),
+      duration: (item.duration ?? '—').trim(),
+      cabin: (item.cabin ?? cabinLabel).trim(),
+      estimatedFarePerPerson: perPerson,
+      estimatedTotalFare: perPerson * Math.max(1, params.travelers),
+      estimatedFareInrPerPerson: perPersonInr,
+      currency: params.currency,
+      bookingTip: (item.bookingTip ?? 'Compare airline direct vs aggregators before booking.').trim(),
+      highlights: (item.highlights ?? 'Balanced international corridor option.').trim(),
+      bookingUrl: flightBookingUrl || defaultBookingUrl,
+      bookingProvider: (item.bookingProvider ?? 'Google Flights').trim(),
+    };
+  });
+
+  return {
+    origin: params.origin,
+    destination: params.destination,
+    departDate: params.departDate,
+    returnDate: params.returnDate,
+    currency: params.currency,
+    travelers: params.travelers,
+    summary:
+      (parsed.summary ?? '').trim() ||
+      `Live international flight options from ${params.origin} to ${params.destination}.`,
+    flights,
+    sources: sources.slice(0, 8),
+    searchedAt: new Date().toISOString(),
+  };
+}
+
+const CITY_TO_IATA: Record<string, string> = {
+  kyoto: 'KIX',
+  osaka: 'KIX',
+  tokyo: 'HND',
+  lisbon: 'LIS',
+  montreal: 'YUL',
+  reykjavik: 'KEF',
+  delhi: 'DEL',
+  'new delhi': 'DEL',
+  mumbai: 'BOM',
+  bombay: 'BOM',
+  bengaluru: 'BLR',
+  bangalore: 'BLR',
+  chennai: 'MAA',
+  hyderabad: 'HYD',
+  kolkata: 'CCU',
+  kochi: 'COK',
+  ahmedabad: 'AMD',
+  pune: 'PNQ',
+  goa: 'GOI',
+  london: 'LHR',
+  paris: 'CDG',
+  'new york': 'JFK',
+  singapore: 'SIN',
+  dubai: 'DXB',
+  bangkok: 'BKK',
+  rome: 'FCO',
+  barcelona: 'BCN',
+  sydney: 'SYD',
+  toronto: 'YYZ',
+  zurich: 'ZRH',
+  vienna: 'VIE',
+  seoul: 'ICN',
+  bali: 'DPS',
+  amsterdam: 'AMS',
+  frankfurt: 'FRA',
+  doha: 'DOH',
+  istanbul: 'IST',
+};
+
+function sanitizeLocationInput(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9\s,()\-]/g, '').trim().slice(0, 80);
+}
+
+async function resolveAirportIata(
+  input: string,
+  apiKey: string
+): Promise<string | null> {
+  const clean = sanitizeLocationInput(input);
+  if (!clean) return null;
+
+  // Match explicit "(DEL)" or standalone 3-letter IATA code
+  const parenMatch = /\(([A-Za-z]{3})\)/.exec(clean);
+  if (parenMatch) return parenMatch[1].toUpperCase();
+  if (/^[A-Za-z]{3}$/.test(clean)) return clean.toUpperCase();
+
+  const lower = clean.toLowerCase();
+  const cityPart = lower.split(',')[0].trim();
+  if (CITY_TO_IATA[cityPart]) return CITY_TO_IATA[cityPart];
+  for (const [city, code] of Object.entries(CITY_TO_IATA)) {
+    if (lower.includes(city)) return code;
+  }
+
+  // Fallback to Aviationstack airports lookup with strict URLSearchParams
+  try {
+    const query = new URLSearchParams({
+      access_key: apiKey,
+      search: cityPart,
+      limit: '1',
+    });
+    const res = await fetch(
+      `http://api.aviationstack.com/v1/airports?${query.toString()}`,
+      { signal: AbortSignal.timeout(8000) }
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      data?: Array<{ iata_code?: string }>;
+    };
+    const found = json.data?.[0]?.iata_code?.trim().toUpperCase();
+    return found && /^[A-Z]{3}$/.test(found) ? found : null;
+  } catch {
+    return null;
+  }
+}
+
+interface AviationstackFlightRaw {
+  flight_date?: string;
+  flight_status?: string;
+  departure?: {
+    airport?: string;
+    iata?: string;
+    terminal?: string | null;
+    gate?: string | null;
+    scheduled?: string;
+  };
+  arrival?: {
+    airport?: string;
+    iata?: string;
+    terminal?: string | null;
+    gate?: string | null;
+    scheduled?: string;
+  };
+  airline?: { name?: string; iata?: string };
+  flight?: { iata?: string; number?: string };
+}
+
+async function queryAviationstackFlights(
+  apiKey: string,
+  filters: { dep_iata?: string; arr_iata?: string }
+): Promise<AviationstackFlightRaw[]> {
+  const params = new URLSearchParams({
+    access_key: apiKey,
+    limit: '12',
+  });
+  if (filters.dep_iata && /^[A-Z]{3}$/.test(filters.dep_iata)) {
+    params.set('dep_iata', filters.dep_iata);
+  }
+  if (filters.arr_iata && /^[A-Z]{3}$/.test(filters.arr_iata)) {
+    params.set('arr_iata', filters.arr_iata);
+  }
+
+  const response = await fetch(
+    `http://api.aviationstack.com/v1/flights?${params.toString()}`,
+    { signal: AbortSignal.timeout(10000) }
+  );
+
+  const payload = (await response.json()) as {
+    data?: AviationstackFlightRaw[];
+    error?: { code?: string | number; message?: string };
+  };
+
+  if (!response.ok || payload.error) {
+    const code = payload.error?.code ? String(payload.error.code) : String(response.status);
+    const msg = payload.error?.message || 'Aviationstack request failed.';
+    throw new Error(`Aviationstack API error (${code}): ${msg}`);
+  }
+
+  return Array.isArray(payload.data) ? payload.data : [];
+}
+
+function getAviationstackKey(): string {
+  return (
+    process.env.AVIATIONSTACK_API_KEY?.trim() ||
+    process.env.AVIATION_STACK_API_KEY?.trim() ||
+    ''
+  );
+}
+
+async function fetchLiveAviationstackSchedules(params: {
+  origin: string;
+  destination: string;
+  departDate: string;
+  returnDate: string;
+  currency: CurrencyCode;
+  cabin: CabinClass;
+}): Promise<LiveFlightSearchResponse> {
+  const apiKey = getAviationstackKey();
+  if (!apiKey) {
+    throw new Error(
+      'AVIATIONSTACK_API_KEY is not configured. Add your Aviationstack API key in Settings > Secrets under AVIATIONSTACK_API_KEY.'
+    );
+  }
+
+  const depIata = await resolveAirportIata(params.origin, apiKey);
+  const arrIata = await resolveAirportIata(params.destination, apiKey);
+
+  if (!depIata || !arrIata) {
+    throw new Error(
+      'Could not resolve 3-letter airport IATA codes for those cities. Try including the airport code, e.g., New Delhi (DEL) and Osaka (KIX).'
+    );
+  }
+
+  let matchType: LiveFlightSearchResponse['matchType'] = 'direct';
+  let note = `Showing live direct flights operating between ${depIata} and ${arrIata}.`;
+  let rawFlights = await queryAviationstackFlights(apiKey, {
+    dep_iata: depIata,
+    arr_iata: arrIata,
+  });
+
+  if (rawFlights.length === 0) {
+    // Most long-haul routes (e.g., DEL -> KIX) connect via hubs; show live international flights arriving at destination airport
+    rawFlights = await queryAviationstackFlights(apiKey, { arr_iata: arrIata });
+    if (rawFlights.length > 0) {
+      matchType = 'destination_arrivals';
+      note = `No live nonstop flights found directly between ${depIata} and ${arrIata} right now. Showing live operating flights arriving into ${arrIata} (use the booking buttons to book a 1-stop ${depIata} → ${arrIata} connection).`;
+    } else {
+      rawFlights = await queryAviationstackFlights(apiKey, { dep_iata: depIata });
+      matchType = 'origin_departures';
+      note = `No live nonstop flights found directly between ${depIata} and ${arrIata} right now. Showing live departures from ${depIata}.`;
+    }
+  }
+
+  const flights: LiveFlightRecord[] = rawFlights.slice(0, 10).map((f, idx) => {
+    const depCode = f.departure?.iata || depIata;
+    const arrCode = f.arrival?.iata || arrIata;
+    const flightIata =
+      f.flight?.iata ||
+      `${f.airline?.iata || ''}${f.flight?.number || ''}`.trim() ||
+      `FLT${idx + 1}`;
+
+    return {
+      id: `av-${flightIata}-${idx}`,
+      flightIata,
+      airlineName: f.airline?.name?.trim() || 'Operating Carrier',
+      status: f.flight_status?.trim() || 'scheduled',
+      flightDate: f.flight_date || params.departDate,
+      departureAirport: f.departure?.airport?.trim() || depCode,
+      departureIata: depCode,
+      departureTerminal: f.departure?.terminal || undefined,
+      departureGate: f.departure?.gate || undefined,
+      departureScheduled: f.departure?.scheduled || undefined,
+      arrivalAirport: f.arrival?.airport?.trim() || arrCode,
+      arrivalIata: arrCode,
+      arrivalTerminal: f.arrival?.terminal || undefined,
+      arrivalGate: f.arrival?.gate || undefined,
+      arrivalScheduled: f.arrival?.scheduled || undefined,
+      bookingUrl: buildGoogleFlightsUrl(
+        depIata,
+        arrIata,
+        params.departDate,
+        params.returnDate,
+        params.cabin,
+        params.currency
+      ),
+    };
+  });
+
+  return {
+    originInput: params.origin,
+    destinationInput: params.destination,
+    departureIata: depIata,
+    arrivalIata: arrIata,
+    matchType,
+    note,
+    flights,
+    searchedAt: new Date().toISOString(),
+  };
+}
+
+const VALID_WEATHER_ICONS = new Set<WeatherIconType>([
+  'sun',
+  'partly_cloudy',
+  'cloudy',
+  'rain',
+  'snow',
+  'storm',
+  'fog',
+]);
+
+function mapWmoWeatherCode(code: number): {
+  condition: string;
+  icon: WeatherIconType;
+} {
+  if (code === 0) return { condition: 'Clear Sky', icon: 'sun' };
+  if (code === 1 || code === 2) return { condition: 'Partly Cloudy', icon: 'partly_cloudy' };
+  if (code === 3) return { condition: 'Overcast', icon: 'cloudy' };
+  if (code === 45 || code === 48) return { condition: 'Foggy', icon: 'fog' };
+  if (
+    (code >= 51 && code <= 67) ||
+    (code >= 80 && code <= 82)
+  ) {
+    return { condition: code >= 63 || code >= 81 ? 'Rain Showers' : 'Light Rain', icon: 'rain' };
+  }
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
+    return { condition: 'Snow', icon: 'snow' };
+  }
+  if (code >= 95) return { condition: 'Thunderstorm', icon: 'storm' };
+  return { condition: 'Partly Cloudy', icon: 'partly_cloudy' };
+}
+
+function formatDayShort(dateStr: string): string {
+  const d = new Date(`${dateStr}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function derivePackingTip(
+  tempC: number,
+  maxRainChance: number,
+  hasSnow: boolean
+): string {
+  const parts: string[] = [];
+  if (hasSnow || tempC <= 4) {
+    parts.push('Pack a warm insulated coat, gloves, and thermal layers');
+  } else if (tempC <= 13) {
+    parts.push('Bring a medium jacket and breathable layering pieces');
+  } else if (tempC <= 23) {
+    parts.push('Light layers and comfortable walking shoes are ideal');
+  } else {
+    parts.push('Pack breathable warm-weather clothing, sunglasses, and sunscreen');
+  }
+  if (maxRainChance >= 40) {
+    parts.push('plus a compact umbrella or rain shell for likely showers');
+  }
+  return `${parts.join(', ')}.`;
+}
+
+interface RawWeatherPayload {
+  resolvedLocation?: string;
+  currentTempC?: number;
+  feelsLikeC?: number;
+  condition?: string;
+  icon?: string;
+  humidityPercent?: number;
+  windKph?: number;
+  packingTip?: string;
+  daily?: Array<{
+    date?: string;
+    dayLabel?: string;
+    condition?: string;
+    icon?: string;
+    tempHighC?: number;
+    tempLowC?: number;
+    precipChance?: number;
+  }>;
+}
+
+async function fetchOpenMeteoLiveWeather(
+  destination: string
+): Promise<WeatherForecastResponse> {
+  const cleanDest = sanitizeLocationInput(destination);
+  const cityOnly = cleanDest.split(',')[0].trim();
+
+  const geoParams = new URLSearchParams({
+    name: cityOnly,
+    count: '1',
+    language: 'en',
+    format: 'json',
+  });
+
+  const geoRes = await fetch(
+    `https://geocoding-api.open-meteo.com/v1/search?${geoParams.toString()}`,
+    { signal: AbortSignal.timeout(8000) }
+  );
+
+  if (!geoRes.ok) {
+    throw new Error('Could not resolve destination coordinates for weather.');
+  }
+
+  const geoJson = (await geoRes.json()) as {
+    results?: Array<{
+      name: string;
+      country?: string;
+      latitude: number;
+      longitude: number;
+    }>;
+  };
+
+  const match = geoJson.results?.[0];
+  if (!match) {
+    throw new Error(`Could not find weather station data for "${cleanDest}".`);
+  }
+
+  const weatherParams = new URLSearchParams({
+    latitude: String(match.latitude),
+    longitude: String(match.longitude),
+    current:
+      'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m',
+    daily:
+      'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+    timezone: 'auto',
+    forecast_days: '5',
+  });
+
+  const weatherRes = await fetch(
+    `https://api.open-meteo.com/v1/forecast?${weatherParams.toString()}`,
+    { signal: AbortSignal.timeout(8000) }
+  );
+
+  if (!weatherRes.ok) {
+    throw new Error('Live weather service is temporarily unavailable.');
+  }
+
+  const data = (await weatherRes.json()) as {
+    current?: {
+      temperature_2m?: number;
+      relative_humidity_2m?: number;
+      apparent_temperature?: number;
+      weather_code?: number;
+      wind_speed_10m?: number;
+    };
+    daily?: {
+      time?: string[];
+      weather_code?: number[];
+      temperature_2m_max?: number[];
+      temperature_2m_min?: number[];
+      precipitation_probability_max?: number[];
+    };
+  };
+
+  const currentCode = data.current?.weather_code ?? 1;
+  const currentMapped = mapWmoWeatherCode(currentCode);
+  const currentTempC = Math.round(data.current?.temperature_2m ?? 15);
+  const feelsLikeC = Math.round(data.current?.apparent_temperature ?? currentTempC);
+
+  const times = data.daily?.time ?? [];
+  const daily: WeatherDayForecast[] = times.slice(0, 5).map((dateStr, idx) => {
+    const mapped = mapWmoWeatherCode(data.daily?.weather_code?.[idx] ?? 1);
+    return {
+      date: dateStr,
+      dayLabel: formatDayShort(dateStr),
+      condition: mapped.condition,
+      icon: mapped.icon,
+      tempHighC: Math.round(data.daily?.temperature_2m_max?.[idx] ?? currentTempC + 3),
+      tempLowC: Math.round(data.daily?.temperature_2m_min?.[idx] ?? currentTempC - 4),
+      precipChance: Math.round(data.daily?.precipitation_probability_max?.[idx] ?? 0),
+    };
+  });
+
+  const maxRain = daily.reduce((m, d) => Math.max(m, d.precipChance), 0);
+  const hasSnow = daily.some((d) => d.icon === 'snow') || currentMapped.icon === 'snow';
+  const resolvedLocation = match.country ? `${match.name}, ${match.country}` : match.name;
+
+  return {
+    destination: cleanDest,
+    resolvedLocation,
+    currentTempC,
+    feelsLikeC,
+    condition: currentMapped.condition,
+    icon: currentMapped.icon,
+    humidityPercent: Math.round(data.current?.relative_humidity_2m ?? 50),
+    windKph: Math.round(data.current?.wind_speed_10m ?? 10),
+    packingTip: derivePackingTip(currentTempC, maxRain, hasSnow),
+    daily,
+    sources: [
+      {
+        title: `Open-Meteo Live Forecast (${resolvedLocation})`,
+        uri: 'https://open-meteo.com/',
+      },
+    ],
+    dataSource: 'open_meteo_live',
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+async function fetchDestinationWeather(params: {
+  destination: string;
+  startDate?: string;
+  endDate?: string;
+}): Promise<WeatherForecastResponse> {
+  const cleanDest = sanitizeLocationInput(params.destination);
+  if (!cleanDest) {
+    throw new Error('Destination city is required for weather lookup.');
+  }
+
+  // Primary path: Gemini with Google Search grounding for real-time weather + web citations
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      const ai = getGeminiClient();
+      const prompt = `Use Google Search to fetch the real-time current weather and 5-day weather forecast for ${cleanDest}.
+${params.startDate ? `The traveler's trip dates are ${params.startDate} to ${params.endDate || params.startDate}.` : ''}
+
+Return ONLY a valid JSON object inside a \`\`\`json code block with this exact shape:
+{
+  "resolvedLocation": "City, Country",
+  "currentTempC": 12,
+  "feelsLikeC": 10,
+  "condition": "Partly Cloudy",
+  "icon": "partly_cloudy",
+  "humidityPercent": 58,
+  "windKph": 14,
+  "packingTip": "One practical sentence of clothing/umbrella advice for this forecast.",
+  "daily": [
+    {
+      "date": "YYYY-MM-DD",
+      "dayLabel": "Fri, Dec 11",
+      "condition": "Partly Cloudy",
+      "icon": "partly_cloudy",
+      "tempHighC": 14,
+      "tempLowC": 6,
+      "precipChance": 20
+    }
+  ]
+}
+Allowed icon values: sun, partly_cloudy, cloudy, rain, snow, storm, fog. Include 5 daily entries in Celsius.`;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are a weather assistant grounded in live Google Search results. Return accurate current weather and 5-day forecast values in Celsius as valid JSON inside a ```json block.',
+          tools: [{ googleSearch: {} }],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (rawText) {
+        const parsed = extractJsonObject(rawText) as RawWeatherPayload;
+        const rawChunks =
+          response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        const seenUris = new Set<string>();
+        const sources: GroundingSource[] = [];
+        for (const chunk of rawChunks) {
+          const uri = chunk.web?.uri;
+          const title = chunk.web?.title;
+          if (uri && !seenUris.has(uri)) {
+            seenUris.add(uri);
+            sources.push({ title: title || uri, uri });
+          }
+        }
+
+        const normalizeIcon = (val?: string): WeatherIconType => {
+          const clean = String(val ?? 'partly_cloudy').toLowerCase() as WeatherIconType;
+          return VALID_WEATHER_ICONS.has(clean) ? clean : 'partly_cloudy';
+        };
+
+        const daily: WeatherDayForecast[] = (parsed.daily ?? [])
+          .slice(0, 5)
+          .map((d, idx) => ({
+            date: d.date || `Day ${idx + 1}`,
+            dayLabel: d.dayLabel || (d.date ? formatDayShort(d.date) : `Day ${idx + 1}`),
+            condition: (d.condition || 'Partly Cloudy').trim(),
+            icon: normalizeIcon(d.icon),
+            tempHighC: Math.round(Number(d.tempHighC) || 15),
+            tempLowC: Math.round(Number(d.tempLowC) || 8),
+            precipChance: Math.max(0, Math.min(100, Math.round(Number(d.precipChance) || 0))),
+          }));
+
+        if (daily.length > 0) {
+          return {
+            destination: cleanDest,
+            resolvedLocation: (parsed.resolvedLocation || cleanDest).trim(),
+            currentTempC: Math.round(Number(parsed.currentTempC) || daily[0].tempHighC),
+            feelsLikeC: Math.round(
+              Number(parsed.feelsLikeC) || Number(parsed.currentTempC) || daily[0].tempHighC
+            ),
+            condition: (parsed.condition || daily[0].condition).trim(),
+            icon: normalizeIcon(parsed.icon),
+            humidityPercent: Math.max(
+              0,
+              Math.min(100, Math.round(Number(parsed.humidityPercent) || 50))
+            ),
+            windKph: Math.max(0, Math.round(Number(parsed.windKph) || 10)),
+            packingTip:
+              (parsed.packingTip || '').trim() ||
+              derivePackingTip(
+                Math.round(Number(parsed.currentTempC) || 15),
+                Math.max(...daily.map((d) => d.precipChance)),
+                daily.some((d) => d.icon === 'snow')
+              ),
+            daily,
+            sources: sources.slice(0, 5),
+            dataSource: 'google_search_grounding',
+            fetchedAt: new Date().toISOString(),
+          };
+        }
+      }
+    } catch (err) {
+      if (!isRetryableQuotaOrBusyError(err)) {
+        // Fall through to Open-Meteo live meteorological fallback if search grounding fails
+      }
+    }
+  }
+
+  // Real-time live meteorological fallback when Google Search grounding hits free-tier quota
+  return fetchOpenMeteoLiveWeather(cleanDest);
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/providers', (_req, res) => {
+    res.json({
+      huggingfaceConfigured: Boolean(process.env.HF_TOKEN?.trim()),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      aviationstackConfigured: Boolean(getAviationstackKey()),
+      hfModel: HF_DEFAULT_MODELS[0],
+    });
+  });
+
+  app.post('/api/itinerary/generate', async (req, res) => {
+    try {
+      const { constraints, placeholderVenues, provider } = req.body as {
+        constraints?: TripConstraints;
+        placeholderVenues?: PlaceholderVenue[];
+        provider?: AiProvider;
+      };
+
+      if (!constraints || !constraints.destination || !constraints.startDate || !constraints.endDate) {
+        res.status(400).json({ error: 'Missing required destination or date range.' });
+        return;
+      }
+
+      const expectedDates = getDateRangeList(constraints.startDate, constraints.endDate);
+      const prompt = buildGenerationPrompt(constraints, expectedDates, placeholderVenues);
+      const draftRaw = await callItineraryLlm(prompt, provider);
+      let itinerary = normalizeItinerary(draftRaw, constraints, expectedDates);
+      let audit = evaluateItinerary(itinerary, constraints);
+
+      // One automatic constraint-repair pass if the first draft missed any rule
+      if (!audit.allPassed) {
+        const repairPrompt = buildRepairPrompt(itinerary, constraints, audit.violations);
+        const repairedRaw = await callItineraryLlm(repairPrompt, provider);
+        const repairedItinerary = normalizeItinerary(repairedRaw, constraints, expectedDates);
+        const repairedAudit = evaluateItinerary(repairedItinerary, constraints);
+        if (repairedAudit.violations.length <= audit.violations.length) {
+          itinerary = repairedItinerary;
+          audit = repairedAudit;
+        }
+      }
+
+      res.json({ itinerary, audit, providerUsed: resolveActiveProvider(provider) });
+    } catch (err) {
+      const formatted = formatLlmError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/itinerary/repair', async (req, res) => {
+    try {
+      const { itinerary: currentItinerary, constraints, provider } = req.body as {
+        itinerary?: Itinerary;
+        constraints?: TripConstraints;
+        provider?: AiProvider;
+      };
+
+      if (!currentItinerary || !constraints) {
+        res.status(400).json({ error: 'Missing itinerary or constraints payload.' });
+        return;
+      }
+
+      const currentAudit = evaluateItinerary(currentItinerary, constraints);
+      if (currentAudit.allPassed) {
+        res.json({ itinerary: currentItinerary, audit: currentAudit });
+        return;
+      }
+
+      const expectedDates = currentItinerary.days.map((d) => d.date);
+      const repairPrompt = buildRepairPrompt(currentItinerary, constraints, currentAudit.violations);
+      const repairedRaw = await callItineraryLlm(repairPrompt, provider);
+      const repairedItinerary = normalizeItinerary(repairedRaw, constraints, expectedDates);
+      const repairedAudit = evaluateItinerary(repairedItinerary, constraints);
+
+      res.json({
+        itinerary: repairedItinerary,
+        audit: repairedAudit,
+        providerUsed: resolveActiveProvider(provider),
+      });
+    } catch (err) {
+      const formatted = formatLlmError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/flights/ideas', async (req, res) => {
+    try {
+      const {
+        origin,
+        destination,
+        departDate,
+        returnDate,
+        travelers,
+        currency,
+        cabin,
+        provider,
+      } = req.body as {
+        origin?: string;
+        destination?: string;
+        departDate?: string;
+        returnDate?: string;
+        travelers?: number;
+        currency?: CurrencyCode;
+        cabin?: CabinClass;
+        provider?: AiProvider;
+      };
+
+      if (!origin || !destination || !departDate || !returnDate) {
+        res
+          .status(400)
+          .json({ error: 'Origin, destination, and travel dates are required.' });
+        return;
+      }
+
+      const result = await searchLiveFlightIdeas({
+        origin: origin.trim(),
+        destination: destination.trim(),
+        departDate,
+        returnDate,
+        travelers: Math.max(1, Math.min(12, Number(travelers) || 1)),
+        currency: currency ?? 'INR',
+        cabin: cabin ?? 'economy',
+        provider,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const formatted = formatLlmError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/flights/live', async (req, res) => {
+    try {
+      const { origin, destination, departDate, returnDate, currency, cabin } =
+        req.body as {
+          origin?: string;
+          destination?: string;
+          departDate?: string;
+          returnDate?: string;
+          currency?: CurrencyCode;
+          cabin?: CabinClass;
+        };
+
+      if (!origin || !destination || !departDate || !returnDate) {
+        res
+          .status(400)
+          .json({ error: 'Origin, destination, and travel dates are required.' });
+        return;
+      }
+
+      const liveResult = await fetchLiveAviationstackSchedules({
+        origin: sanitizeLocationInput(origin),
+        destination: sanitizeLocationInput(destination),
+        departDate,
+        returnDate,
+        currency: currency ?? 'INR',
+        cabin: cabin ?? 'economy',
+      });
+
+      res.json(liveResult);
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const status = rawMessage.includes('AVIATIONSTACK_API_KEY is not configured')
+        ? 500
+        : rawMessage.includes('Could not resolve')
+          ? 400
+          : 502;
+      res.status(status).json({ error: rawMessage });
+    }
+  });
+
+  app.post('/api/weather/forecast', async (req, res) => {
+    try {
+      const { destination, startDate, endDate } = req.body as {
+        destination?: string;
+        startDate?: string;
+        endDate?: string;
+      };
+
+      if (!destination || !destination.trim()) {
+        res.status(400).json({ error: 'Destination city is required.' });
+        return;
+      }
+
+      const forecast = await fetchDestinationWeather({
+        destination,
+        startDate,
+        endDate,
+      });
+
+      res.json(forecast);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to fetch weather forecast.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Waymark server running on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

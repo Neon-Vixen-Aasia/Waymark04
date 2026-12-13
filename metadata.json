@@ -1,0 +1,6 @@
+{
+  "name": "Waymark — Constraint-Aware Travel Plan Builder",
+  "description": "Build multi-day travel itineraries under strict budget and schedule constraints, run real-time constraint-satisfaction checks, and export to iCalendar (.ics).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
